@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
+import 'package:scrolling_subtitles/data/config_options.dart';
 import 'package:scrolling_subtitles/data/frame_state.dart';
 import 'package:scrolling_subtitles/providers/options_provider.dart';
 import 'package:scrolling_subtitles/providers/subtitle_provider.dart';
@@ -9,15 +10,13 @@ import 'package:subtitle/subtitle.dart';
 
 part 'frame_state_provider.g.dart';
 
-@riverpod
-FrameState frameState(Ref ref) {
-  final time = ref.watch(timelineProvider);
-
-  final subtitles = ref.watch(subtitleProvider.select((s) => s.subtitles));
-  final backgroundSubs =
-      ref.watch(subtitleProvider.select((s) => s.backgroundSubs));
-  final options = ref.watch(optionsProvider);
-
+/// Pure frame math shared by the live preview and the exporter.
+FrameState buildFrameState({
+  required Duration time,
+  required List<Subtitle> subtitles,
+  required List<Subtitle> backgroundSubs,
+  required ConfigOptions options,
+}) {
   final effectiveTime = time + options.subDelay;
 
   final subStartTime =
@@ -60,6 +59,17 @@ FrameState frameState(Ref ref) {
     transitionStart: transitionStart,
     transitionProgress: progress,
     colorTransitionProgress: colorProgress,
+  );
+}
+
+@riverpod
+FrameState frameState(Ref ref) {
+  return buildFrameState(
+    time: ref.watch(timelineProvider),
+    subtitles: ref.watch(subtitleProvider.select((s) => s.subtitles)),
+    backgroundSubs:
+        ref.watch(subtitleProvider.select((s) => s.backgroundSubs)),
+    options: ref.watch(optionsProvider),
   );
 }
 

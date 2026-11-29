@@ -2,19 +2,79 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:provider/provider.dart' as legacy;
-import 'package:scrolling_subtitles/providers/frame_state_provider.dart'
-    show frameState, frameStateProvider;
-import 'package:scrolling_subtitles/providers/timeline_provider.dart';
-import 'package:scrolling_subtitles/states/colors_state.dart';
-import 'package:scrolling_subtitles/states/image_state.dart';
-import 'package:scrolling_subtitles/widgets/video_section/export_video_frame.dart';
+import 'package:scrolling_subtitles/providers/frame_state_provider.dart';
+import 'package:scrolling_subtitles/providers/options_provider.dart';
+import 'package:scrolling_subtitles/providers/subtitle_provider.dart';
+import 'package:scrolling_subtitles/services/export_session.dart';
+
+class ExportStats {
+  const ExportStats({
+    required this.encoder,
+    required this.encoderPick,
+    required this.frames,
+    required this.width,
+    required this.height,
+    required this.fullRasters,
+    required this.plateRasters,
+    required this.stripRasters,
+    required this.stripReuses,
+    required this.clockRasters,
+    required this.clockReuses,
+    required this.cpuComposites,
+    required this.capture,
+    required this.wall,
+    required this.outputBytes,
+    required this.outputPath,
+  });
+
+  final String encoder;
+  final Duration encoderPick;
+  final int frames;
+  final int width;
+  final int height;
+  final int fullRasters;
+  final int plateRasters;
+  final int stripRasters;
+  final int stripReuses;
+  final int clockRasters;
+  final int clockReuses;
+  final int cpuComposites;
+  final Duration capture;
+  final Duration wall;
+  final int outputBytes;
+  final String outputPath;
+
+  double get framesPerSecond =>
+      wall.inMicroseconds == 0 ? 0 : frames / wall.inMicroseconds * 1000000;
+
+  double get captureFramesPerSecond => capture.inMicroseconds == 0
+      ? 0
+      : frames / capture.inMicroseconds * 1000000;
+
+  Map<String, Object> toJson() => {
+        'encoder': encoder,
+        'encoderPickMs': encoderPick.inMilliseconds,
+        'frames': frames,
+        'width': width,
+        'height': height,
+        'fullRasters': fullRasters,
+        'plateRasters': plateRasters,
+        'stripRasters': stripRasters,
+        'stripReuses': stripReuses,
+        'clockRasters': clockRasters,
+        'clockReuses': clockReuses,
+        'cpuComposites': cpuComposites,
+        'captureMs': capture.inMilliseconds,
+        'wallMs': wall.inMilliseconds,
+        'captureFps': captureFramesPerSecond,
+        'wallFps': framesPerSecond,
+        'outputBytes': outputBytes,
+        'outputPath': outputPath,
+      };
+}
 
 class VideoExportService {
   final BuildContext context;
@@ -25,7 +85,7 @@ class VideoExportService {
     required this.parentContainer,
   });
 
-  Future<void> exportVideo({
+  Future<ExportStats> exportVideo({
     required String outputPath,
     String? audioPath,
     Duration startOffset = Duration.zero,
@@ -35,210 +95,225 @@ class VideoExportService {
     void Function(double progress, int frame, int total)? onProgress,
     void Function(int frame, int total)? onEncodingProgress,
   }) async {
-    final exportContainer = ProviderContainer(
-      parent: parentContainer,
-      overrides: [
-        timelineProvider.overrideWith(TimelineNotifier.new),
-        // frameStateProvider must also be overridden so it is re-created in
-        // this container's scope and watches the child's timelineProvider.
-        // Without this, Riverpod uses the parent's instance, which watches
-        // the main app timeline — so the export always renders the wrong time.
-        frameStateProvider.overrideWith(frameState),
-      ],
+    final pickWatch = Stopwatch()..start();
+    final encoder = await _pickEncoder();
+    pickWatch.stop();
+
+    final session = await ExportSession.open(
+      context: context,
+      parentContainer: parentContainer,
+      totalDuration: audioDuration ?? startOffset + duration,
     );
-    final timelineSub = exportContainer.listen(timelineProvider, (_, __) {});
 
-    final imageState = legacy.Provider.of<ImageState>(context, listen: false);
-    final colorsState = legacy.Provider.of<ColorsState>(context, listen: false);
+    final wall = Stopwatch()..start();
+    var capture = Duration.zero;
+    try {
+      final totalFrames = (duration.inMilliseconds * fps / 1000).round();
+      final plans = planFrames(
+        container: parentContainer,
+        startOffset: startOffset,
+        fps: fps,
+        totalFrames: totalFrames,
+      );
 
-    final overlay = Overlay.of(context);
-    final entry = OverlayEntry(
-      builder: (_) => Transform.translate(
-        offset: const Offset(-99999, 0),
-        child: UncontrolledProviderScope(
-          container: exportContainer,
-          child: legacy.MultiProvider(
-            providers: [
-              legacy.ChangeNotifierProvider<ImageState>.value(
-                  value: imageState),
-              legacy.ChangeNotifierProvider<ColorsState>.value(
-                  value: colorsState),
-            ],
-            child: ExportVideoFrame(
-                totalDuration: audioDuration ?? startOffset + duration),
+      Future<Uint8List> produce(int index) async {
+        final watch = Stopwatch()..start();
+        final bytes = await session.render(
+          time: plans[index].time,
+          usePlate: plans[index].usePlate,
+        );
+        watch.stop();
+        capture += watch.elapsed;
+        return bytes;
+      }
+
+      final first = await produce(0);
+      final frameW = session.width;
+      final frameH = session.height;
+      if (first.length != frameW * frameH * 4) {
+        throw StateError(
+          'Frame bytes ${first.length} do not match ${frameW}x$frameH',
+        );
+      }
+
+      final encoderArgs = _encoderArgs(encoder, frameW, frameH);
+
+      final ffmpeg = await Process.start('ffmpeg', [
+        '-y',
+
+        // video input
+        '-framerate', '$fps',
+        '-f', 'rawvideo',
+        '-pix_fmt', 'rgba',
+        '-video_size', '${frameW}x$frameH',
+        '-i', 'pipe:0',
+
+        // optional audio
+        // -ss before -i seeks the audio to where the video starts.
+        if (audioPath != null) ...[
+          '-ss',
+          '${startOffset.inMicroseconds / 1000000}',
+          '-i',
+          audioPath,
+        ],
+
+        // explicit mapping
+        if (audioPath != null) ...[
+          '-map', '0:v:0',
+          '-map', '1:a:0',
+        ] else ...[
+          '-map', '0:v:0',
+        ],
+
+        // encoding
+        ...encoderArgs,
+
+        // audio encoding (IMPORTANT)
+        if (audioPath != null) ...[
+          '-c:a', 'aac',
+          '-b:a', '192k',
+        ],
+
+        // duration handling
+        if (audioPath != null) '-shortest',
+
+        '-progress', 'pipe:2',
+        '-loglevel', 'error',
+        outputPath,
+      ]);
+
+      final stderrBuf = StringBuffer();
+      var stderrRemainder = '';
+      ffmpeg.stderr.listen((b) {
+        final chunk = String.fromCharCodes(b);
+        stderrBuf.write(chunk);
+        stderrRemainder += chunk;
+        while (stderrRemainder.contains('\n')) {
+          final idx = stderrRemainder.indexOf('\n');
+          final line = stderrRemainder.substring(0, idx).trim();
+          stderrRemainder = stderrRemainder.substring(idx + 1);
+          if (line.startsWith('frame=')) {
+            final f = int.tryParse(line.substring(6).trim());
+            if (f != null) onEncodingProgress?.call(f, totalFrames);
+          }
+        }
+      });
+
+      try {
+        const bufferSize = 500;
+        final queue = Queue<Uint8List>();
+        Completer<void>? spaceReady;
+        Completer<void>? dataReady;
+        var renderDone = false;
+
+        Future<void> enqueue(Uint8List data) async {
+          while (queue.length >= bufferSize) {
+            spaceReady = Completer();
+            await spaceReady!.future;
+          }
+          queue.addLast(data);
+          dataReady?.complete();
+          dataReady = null;
+        }
+
+        Future<void> writer() async {
+          while (true) {
+            while (queue.isEmpty) {
+              if (renderDone) return;
+              dataReady = Completer();
+              await dataReady!.future;
+            }
+            final data = queue.removeFirst();
+            if (queue.length == bufferSize - 1) {
+              spaceReady?.complete();
+              spaceReady = null;
+            }
+            await ffmpeg.stdin.addStream(Stream.value(data));
+          }
+        }
+
+        final writerFuture = writer();
+
+        await enqueue(first);
+        onProgress?.call(0, 0, totalFrames);
+
+        for (var frame = 1; frame < totalFrames; frame++) {
+          await enqueue(await produce(frame));
+          onProgress?.call(frame / totalFrames, frame, totalFrames);
+        }
+
+        renderDone = true;
+        dataReady?.complete();
+        await writerFuture;
+
+        await ffmpeg.stdin.close();
+        final exitCode = await ffmpeg.exitCode;
+        if (exitCode != 0) throw Exception('ffmpeg failed:\n$stderrBuf');
+      } catch (e) {
+        ffmpeg.stdin.close().ignore();
+        ffmpeg.kill();
+        rethrow;
+      }
+    } finally {
+      wall.stop();
+      session.close();
+    }
+
+    final outputBytes = await File(outputPath).length();
+    return ExportStats(
+      encoder: encoder,
+      encoderPick: pickWatch.elapsed,
+      frames: (duration.inMilliseconds * fps / 1000).round(),
+      width: session.width,
+      height: session.height,
+      fullRasters: session.fullRasters,
+      plateRasters: session.plateRasters,
+      stripRasters: session.stripRasters,
+      stripReuses: session.stripReuses,
+      clockRasters: session.clockRasters,
+      clockReuses: session.clockReuses,
+      cpuComposites: session.cpuComposites,
+      capture: capture,
+      wall: wall.elapsed,
+      outputBytes: outputBytes,
+      outputPath: outputPath,
+    );
+  }
+
+  static List<({Duration time, bool usePlate})> planFrames({
+    required ProviderContainer container,
+    required Duration startOffset,
+    required int fps,
+    required int totalFrames,
+  }) {
+    final subtitles = container.read(subtitleProvider).subtitles;
+    final backgroundSubs = container.read(subtitleProvider).backgroundSubs;
+    final options = container.read(optionsProvider);
+    final keys = <String>[];
+    final times = <Duration>[];
+    for (var frame = 0; frame < totalFrames; frame++) {
+      final time = startOffset +
+          Duration(microseconds: (frame * 1000000 / fps).round());
+      times.add(time);
+      keys.add(
+        ExportSession.baseKeyOf(
+          buildFrameState(
+            time: time,
+            subtitles: subtitles,
+            backgroundSubs: backgroundSubs,
+            options: options,
           ),
         ),
-      ),
-    );
-
-    overlay.insert(entry);
-    await SchedulerBinding.instance.endOfFrame;
-    await SchedulerBinding.instance.endOfFrame;
-
-    // Render frame 0 first so we can read the actual pixel dimensions
-    // from the ui.Image rather than guessing from float arithmetic.
-    // Any mismatch between reported size and actual bytes = noise.
-    RenderRepaintBoundary boundary() {
-      final b = ExportVideoFrame.repaintKey.currentContext?.findRenderObject()
-          as RenderRepaintBoundary?;
-      if (b == null) throw Exception('RepaintBoundary not found');
-      return b;
+      );
     }
-
-    exportContainer.read(timelineProvider.notifier).setTime(startOffset);
-    await SchedulerBinding.instance.endOfFrame;
-
-    final probeImage = await boundary().toImage(pixelRatio: 1.0);
-    final frameW = probeImage.width; // ground-truth pixel width
-    final frameH = probeImage.height; // ground-truth pixel height
-    final probeBytes =
-        await probeImage.toByteData(format: ui.ImageByteFormat.rawRgba);
-    probeImage.dispose();
-    if (probeBytes == null) throw Exception('Failed to read probe frame');
-
-    final encoder = await _pickEncoder();
-    final encoderArgs = _encoderArgs(encoder, frameW, frameH);
-
-    final ffmpeg = await Process.start('ffmpeg', [
-      '-y',
-
-      // video input
-      '-framerate', '$fps',
-      '-f', 'rawvideo',
-      '-pix_fmt', 'rgba',
-      '-video_size', '${frameW}x$frameH',
-      '-i', 'pipe:0',
-
-      // optional audio
-      // -ss before -i seeks the audio to where the video starts.
-      if (audioPath != null) ...[
-        '-ss',
-        '${startOffset.inMicroseconds / 1000000}',
-        '-i',
-        audioPath,
-      ],
-
-      // explicit mapping
-      if (audioPath != null) ...[
-        '-map',
-        '0:v:0',
-        '-map',
-        '1:a:0',
-      ] else ...[
-        '-map',
-        '0:v:0',
-      ],
-
-      // encoding
-      ...encoderArgs,
-
-      // audio encoding (IMPORTANT)
-      if (audioPath != null) ...[
-        '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-      ],
-
-      // duration handling
-      if (audioPath != null) '-shortest',
-
-      '-progress', 'pipe:2',
-      '-loglevel', 'error',
-      outputPath,
-    ]);
-
-    final totalFrames = (duration.inMilliseconds * fps / 1000).round();
-
-    final stderrBuf = StringBuffer();
-    var stderrRemainder = '';
-    ffmpeg.stderr.listen((b) {
-      final chunk = String.fromCharCodes(b);
-      stderrBuf.write(chunk);
-      stderrRemainder += chunk;
-      while (stderrRemainder.contains('\n')) {
-        final idx = stderrRemainder.indexOf('\n');
-        final line = stderrRemainder.substring(0, idx).trim();
-        stderrRemainder = stderrRemainder.substring(idx + 1);
-        if (line.startsWith('frame=')) {
-          final f = int.tryParse(line.substring(6).trim());
-          if (f != null) onEncodingProgress?.call(f, totalFrames);
-        }
-      }
-    });
-
-    try {
-      const bufferSize = 500;
-      final queue = Queue<Uint8List>();
-      Completer<void>? spaceReady;
-      Completer<void>? dataReady;
-      var renderDone = false;
-
-      Future<void> enqueue(Uint8List data) async {
-        while (queue.length >= bufferSize) {
-          spaceReady = Completer();
-          await spaceReady!.future;
-        }
-        queue.addLast(data);
-        dataReady?.complete();
-        dataReady = null;
-      }
-
-      Future<void> writer() async {
-        while (true) {
-          while (queue.isEmpty) {
-            if (renderDone) return;
-            dataReady = Completer();
-            await dataReady!.future;
-          }
-          final data = queue.removeFirst();
-          if (queue.length == bufferSize - 1) {
-            spaceReady?.complete();
-            spaceReady = null;
-          }
-          await ffmpeg.stdin.addStream(Stream.value(data));
-        }
-      }
-
-      final writerFuture = writer();
-
-      await enqueue(probeBytes.buffer.asUint8List());
-      onProgress?.call(0, 0, totalFrames);
-
-      for (int frame = 1; frame < totalFrames; frame++) {
-        final timestamp = startOffset +
-            Duration(microseconds: (frame * 1000000 / fps).round());
-
-        exportContainer.read(timelineProvider.notifier).setTime(timestamp);
-
-        await SchedulerBinding.instance.endOfFrame;
-
-        final image = await boundary().toImage(pixelRatio: 1.0);
-        final byteData =
-            await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-        image.dispose();
-        if (byteData == null) throw Exception('Failed to read frame $frame');
-
-        await enqueue(byteData.buffer.asUint8List());
-        onProgress?.call(frame / totalFrames, frame, totalFrames);
-      }
-
-      renderDone = true;
-      dataReady?.complete();
-      await writerFuture;
-
-      await ffmpeg.stdin.close();
-      final exitCode = await ffmpeg.exitCode;
-      if (exitCode != 0) throw Exception('ffmpeg failed:\n$stderrBuf');
-    } catch (e) {
-      ffmpeg.stdin.close().ignore();
-      ffmpeg.kill();
-      rethrow;
-    } finally {
-      timelineSub.close();
-      exportContainer.dispose();
-      entry.remove();
-    }
+    return [
+      for (var i = 0; i < totalFrames; i++)
+        (
+          time: times[i],
+          usePlate: (i > 0 && keys[i] == keys[i - 1]) ||
+              (i + 1 < totalFrames && keys[i] == keys[i + 1]),
+        ),
+    ];
   }
 
   /// Returns the best H.264 encoder that works on this machine.

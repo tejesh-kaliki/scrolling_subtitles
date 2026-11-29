@@ -19,6 +19,8 @@ class SubtitleHighlight extends StatelessWidget {
     this.nextSubtitle,
     this.height = 80.0,
     this.maxHeight = double.infinity,
+    this.showPointer = true,
+    this.pointerKey,
   });
 
   final Subtitle? subtitle;
@@ -28,6 +30,11 @@ class SubtitleHighlight extends StatelessWidget {
   final double colorProgress;
   final double height;
   final double maxHeight;
+
+  /// When false, the slot is kept so layout matches, but the triangles are not
+  /// painted. The exporter uses this for a cached plate.
+  final bool showPointer;
+  final Key? pointerKey;
 
   List<Color> _colors(BuildContext context, Subtitle? s) {
     final colorsState = context.watch<ColorsState>();
@@ -90,7 +97,12 @@ class SubtitleHighlight extends StatelessWidget {
       children: [
         Flexible(
           fit: FlexFit.tight,
-          child: SubtitlePointer(colors: pointerColors, timestamp: timestamp),
+          child: SizedBox.expand(
+            key: pointerKey,
+            child: showPointer
+                ? SubtitlePointer(colors: pointerColors, timestamp: timestamp)
+                : const SizedBox.shrink(),
+          ),
         ),
         Flexible(
           flex: 8,
