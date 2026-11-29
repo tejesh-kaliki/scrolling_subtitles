@@ -29,8 +29,12 @@ class ExportVideoFrame extends ConsumerWidget {
   static const double videoHeight = 1024.0;
 
   final Duration totalDuration;
+  final Map<String, double> subtitleHeightMap;
 
-  const ExportVideoFrame({super.key, this.totalDuration = Duration.zero});
+  const ExportVideoFrame(
+      {super.key,
+      this.totalDuration = Duration.zero,
+      this.subtitleHeightMap = const {}});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -112,8 +116,7 @@ class ExportVideoFrame extends ConsumerWidget {
     double subWidth,
     FrameState frameState,
   ) {
-    final subtitles =
-        ref.read(subtitleProvider.select((s) => s.subtitles));
+    final subtitles = ref.read(subtitleProvider.select((s) => s.subtitles));
     final subtitle = (frameState.currentSubIndex >= 0 &&
             frameState.currentSubIndex < subtitles.length)
         ? subtitles[frameState.currentSubIndex]
@@ -124,11 +127,10 @@ class ExportVideoFrame extends ConsumerWidget {
     if (subtitle == null) return Container();
 
     final height = imageHeight / subsPerPage;
-    final subHeight = SubtitlePainter.getTextDisplayHeight(
-      subtitle.textWithoutSpeaker,
-      subWidth - 40,
-      ref.read(optionsProvider),
-    );
+    final text = subtitle.textWithoutSpeaker;
+    final subHeight = subtitleHeightMap[text] ??
+        SubtitlePainter.getTextDisplayHeight(
+            text, subWidth - 40, ref.read(optionsProvider));
     final highlightHeight = max(height * 0.8, subHeight + 35);
 
     return _setPosAndHeight(
@@ -196,8 +198,7 @@ class ExportVideoFrame extends ConsumerWidget {
   Widget _setPosAndHeight({required Widget child, required double pos}) {
     return Align(
       alignment: FractionalOffset(0, pos / (subsPerPage - 1)),
-      child:
-          FractionallySizedBox(heightFactor: 1 / subsPerPage, child: child),
+      child: FractionallySizedBox(heightFactor: 1 / subsPerPage, child: child),
     );
   }
 }

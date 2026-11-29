@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -15,8 +17,6 @@ import 'package:scrolling_subtitles/states/image_state.dart';
 import 'package:scrolling_subtitles/widgets/video_section/export_video_frame.dart';
 
 class VideoExportService {
-  static const int fps = 30;
-
   final BuildContext context;
   final ProviderContainer parentContainer;
 
@@ -27,7 +27,11 @@ class VideoExportService {
 
   Future<void> exportVideo({
     required String outputPath,
+    String? audioPath,
+    Duration startOffset = Duration.zero,
     Duration duration = const Duration(minutes: 1),
+    Duration? audioDuration,
+    int fps = 10,
     void Function(double progress, int frame, int total)? onProgress,
     void Function(int frame, int total)? onEncodingProgress,
   }) async {
@@ -60,7 +64,8 @@ class VideoExportService {
               legacy.ChangeNotifierProvider<ColorsState>.value(
                   value: colorsState),
             ],
-            child: ExportVideoFrame(totalDuration: duration),
+            child: ExportVideoFrame(
+                totalDuration: audioDuration ?? startOffset + duration),
           ),
         ),
       ),
@@ -73,20 +78,21 @@ class VideoExportService {
     // Render frame 0 first so we can read the actual pixel dimensions
     // from the ui.Image rather than guessing from float arithmetic.
     // Any mismatch between reported size and actual bytes = noise.
-    RenderRepaintBoundary _boundary() {
+    RenderRepaintBoundary boundary() {
       final b = ExportVideoFrame.repaintKey.currentContext?.findRenderObject()
           as RenderRepaintBoundary?;
       if (b == null) throw Exception('RepaintBoundary not found');
       return b;
     }
 
-    exportContainer.read(timelineProvider.notifier).setTime(Duration.zero);
+    exportContainer.read(timelineProvider.notifier).setTime(startOffset);
     await SchedulerBinding.instance.endOfFrame;
 
-    final probeImage = await _boundary().toImage(pixelRatio: 1.0);
-    final frameW = probeImage.width;   // ground-truth pixel width
-    final frameH = probeImage.height;  // ground-truth pixel height
-    final probeBytes = await probeImage.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final probeImage = await boundary().toImage(pixelRatio: 1.0);
+    final frameW = probeImage.width; // ground-truth pixel width
+    final frameH = probeImage.height; // ground-truth pixel height
+    final probeBytes =
+        await probeImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     probeImage.dispose();
     if (probeBytes == null) throw Exception('Failed to read probe frame');
 
@@ -95,12 +101,48 @@ class VideoExportService {
 
     final ffmpeg = await Process.start('ffmpeg', [
       '-y',
+
+      // video input
       '-framerate', '$fps',
       '-f', 'rawvideo',
       '-pix_fmt', 'rgba',
       '-video_size', '${frameW}x$frameH',
       '-i', 'pipe:0',
+
+      // optional audio
+      // -ss before -i seeks the audio to where the video starts.
+      if (audioPath != null) ...[
+        '-ss',
+        '${startOffset.inMicroseconds / 1000000}',
+        '-i',
+        audioPath,
+      ],
+
+      // explicit mapping
+      if (audioPath != null) ...[
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+      ] else ...[
+        '-map',
+        '0:v:0',
+      ],
+
+      // encoding
       ...encoderArgs,
+
+      // audio encoding (IMPORTANT)
+      if (audioPath != null) ...[
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+      ],
+
+      // duration handling
+      if (audioPath != null) '-shortest',
+
       '-progress', 'pipe:2',
       '-loglevel', 'error',
       outputPath,
@@ -126,28 +168,64 @@ class VideoExportService {
     });
 
     try {
+      const bufferSize = 500;
+      final queue = Queue<Uint8List>();
+      Completer<void>? spaceReady;
+      Completer<void>? dataReady;
+      var renderDone = false;
 
-      // Send frame 0 (already captured above).
-      ffmpeg.stdin.add(probeBytes.buffer.asUint8List());
+      Future<void> enqueue(Uint8List data) async {
+        while (queue.length >= bufferSize) {
+          spaceReady = Completer();
+          await spaceReady!.future;
+        }
+        queue.addLast(data);
+        dataReady?.complete();
+        dataReady = null;
+      }
+
+      Future<void> writer() async {
+        while (true) {
+          while (queue.isEmpty) {
+            if (renderDone) return;
+            dataReady = Completer();
+            await dataReady!.future;
+          }
+          final data = queue.removeFirst();
+          if (queue.length == bufferSize - 1) {
+            spaceReady?.complete();
+            spaceReady = null;
+          }
+          await ffmpeg.stdin.addStream(Stream.value(data));
+        }
+      }
+
+      final writerFuture = writer();
+
+      await enqueue(probeBytes.buffer.asUint8List());
       onProgress?.call(0, 0, totalFrames);
 
       for (int frame = 1; frame < totalFrames; frame++) {
-        final timestamp =
+        final timestamp = startOffset +
             Duration(microseconds: (frame * 1000000 / fps).round());
 
         exportContainer.read(timelineProvider.notifier).setTime(timestamp);
 
         await SchedulerBinding.instance.endOfFrame;
 
-        final image = await _boundary().toImage(pixelRatio: 1.0);
+        final image = await boundary().toImage(pixelRatio: 1.0);
         final byteData =
             await image.toByteData(format: ui.ImageByteFormat.rawRgba);
         image.dispose();
         if (byteData == null) throw Exception('Failed to read frame $frame');
 
-        ffmpeg.stdin.add(byteData.buffer.asUint8List());
+        await enqueue(byteData.buffer.asUint8List());
         onProgress?.call(frame / totalFrames, frame, totalFrames);
       }
+
+      renderDone = true;
+      dataReady?.complete();
+      await writerFuture;
 
       await ffmpeg.stdin.close();
       final exitCode = await ffmpeg.exitCode;
@@ -163,13 +241,21 @@ class VideoExportService {
     }
   }
 
-  /// Returns the best available H.264 encoder name.
+  /// Returns the best H.264 encoder that works on this machine.
+  /// ffmpeg lists hardware encoders even without matching hardware, so each
+  /// candidate has to encode a test frame.
   static Future<String> _pickEncoder() async {
-    final result = await Process.run('ffmpeg', ['-hide_banner', '-encoders'],
-        runInShell: true);
-    final out = result.stdout as String;
     for (final candidate in ['h264_nvenc', 'h264_vaapi']) {
-      if (out.contains(candidate)) return candidate;
+      final result = await Process.run('ffmpeg', [
+        '-loglevel', 'error',
+        '-f', 'lavfi',
+        '-i', 'color=size=256x256',
+        '-frames:v', '1',
+        ..._encoderArgs(candidate, 256, 256),
+        '-f', 'null',
+        '-',
+      ]);
+      if (result.exitCode == 0) return candidate;
     }
     return 'libx264';
   }
@@ -187,29 +273,38 @@ class VideoExportService {
       case 'h264_nvenc':
         return [
           ...evenScale,
-          '-c:v', 'h264_nvenc',
-          '-preset', 'p4',
-          '-rc', 'vbr',
-          '-cq', '18',
-          '-pix_fmt', 'yuv420p',
+          '-c:v',
+          'h264_nvenc',
+          '-preset',
+          'p4',
+          '-rc',
+          'vbr',
+          '-cq',
+          '18',
+          '-pix_fmt',
+          'yuv420p',
         ];
       case 'h264_vaapi':
         return [
-          '-vaapi_device', '/dev/dri/renderD128',
-          '-vf', 'format=nv12,hwupload${(w.isEven && h.isEven) ? '' : ',scale=trunc(iw/2)*2:trunc(ih/2)*2'}',
-          '-c:v', 'h264_vaapi',
-          '-qp', '18',
+          '-vaapi_device',
+          '/dev/dri/renderD128',
+          '-vf',
+          '${(w.isEven && h.isEven) ? '' : 'scale=trunc(iw/2)*2:trunc(ih/2)*2,'}format=nv12,hwupload',
+          '-c:v',
+          'h264_vaapi',
+          '-qp',
+          '18',
         ];
       default:
         return [
           ...evenScale,
-          '-c:v', 'libx264',
-          '-crf', '18',
-          '-pix_fmt', 'yuv420p',
+          '-c:v',
+          'libx264',
+          '-crf',
+          '18',
+          '-pix_fmt',
+          'yuv420p',
         ];
     }
   }
-
-
 }
-

@@ -3,6 +3,10 @@
 Releases: https://github.com/tejesh-kaliki/scrolling_subtitles/releases
 
 ## Usage:
+### Video Export:
+- Use the export button below the playback controls to save an `mp4`, with a chosen start time, end time and FPS.
+- `ffmpeg` must be installed and available on your `PATH`.
+
 ### Subtitle Specification:
 This app currently only supports `vtt` for the subtitle file. Follow these specifications for the content of the subtitle line:
 #### 1. Adding character name:
