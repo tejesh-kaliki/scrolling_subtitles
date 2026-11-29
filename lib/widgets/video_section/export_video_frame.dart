@@ -21,6 +21,8 @@ import 'subtitle_painter.dart';
 /// No audio dependency — meant to be scoped to an export ProviderContainer.
 class ExportVideoFrame extends ConsumerWidget {
   static final repaintKey = GlobalKey();
+  static final mainPointerKey = GlobalKey();
+  static final backgroundPointerKey = GlobalKey();
 
   static const int subsPerPage = 8;
   static const double subPosition = 5.5;
@@ -31,10 +33,19 @@ class ExportVideoFrame extends ConsumerWidget {
   final Duration totalDuration;
   final Map<String, double> subtitleHeightMap;
 
-  const ExportVideoFrame(
-      {super.key,
-      this.totalDuration = Duration.zero,
-      this.subtitleHeightMap = const {}});
+  /// Triangles track a sine of the timestamp, so they change every frame.
+  /// The exporter turns them off for the still plate and copies them back
+  /// from a full frame.
+  final bool showPointers;
+  final bool showClock;
+
+  const ExportVideoFrame({
+    super.key,
+    this.totalDuration = Duration.zero,
+    this.subtitleHeightMap = const {},
+    this.showPointers = true,
+    this.showClock = true,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -44,57 +55,60 @@ class ExportVideoFrame extends ConsumerWidget {
     final videoWidth = imageSize.width * (videoHeight / imageSize.height);
     final subWidth = videoWidth * subtitleWidthFactor;
 
+    final scene = SizedBox(
+      width: videoWidth,
+      height: videoHeight,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          _displayImage(imageState.image),
+          Opacity(
+            opacity: frameState.overlayOpacity,
+            child: Container(
+              color: Colors.black.withValues(alpha: 0.5),
+              child: _showSubtitleHighlight(
+                  ref, videoHeight, subWidth, frameState),
+            ),
+          ),
+          Opacity(
+            opacity: frameState.showSubs ? 1 : 0,
+            child: SizedBox(
+              width: subWidth,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: SubtitleListView(
+                  onChange: (_) {},
+                  blurPreview: true,
+                  totalDivs: subsPerPage,
+                  subPosition: subPosition,
+                  currentIndex: frameState.currentSubIndex,
+                  scrollOffset: frameState.scrollOffset,
+                ),
+              ),
+            ),
+          ),
+          _showBackgroundSub(ref, videoHeight, subWidth, frameState),
+          if (showClock)
+            Positioned(
+              top: 15,
+              right: 15,
+              child: PlaybackPosition(
+                position: frameState.effectiveTime,
+                total: totalDuration,
+              ),
+            ),
+        ],
+      ),
+    );
+
     // Material provides DefaultTextStyle; UnconstrainedBox breaks the
-    // overlay's tight screen-size constraints so SizedBox can set its own size.
+    // overlay's tight screen-size constraints so the frame can set its own size.
     return Material(
       color: Colors.transparent,
       child: UnconstrainedBox(
         child: RepaintBoundary(
           key: ExportVideoFrame.repaintKey,
-          child: SizedBox(
-            width: videoWidth,
-            height: videoHeight,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                _displayImage(imageState.image),
-                Opacity(
-                  opacity: frameState.overlayOpacity,
-                  child: Container(
-                    color: Colors.black.withValues(alpha: 0.5),
-                    child: _showSubtitleHighlight(
-                        ref, videoHeight, subWidth, frameState),
-                  ),
-                ),
-                Opacity(
-                  opacity: frameState.showSubs ? 1 : 0,
-                  child: SizedBox(
-                    width: subWidth,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 20),
-                      child: SubtitleListView(
-                        onChange: (_) {},
-                        blurPreview: true,
-                        totalDivs: subsPerPage,
-                        subPosition: subPosition,
-                        currentIndex: frameState.currentSubIndex,
-                        scrollOffset: frameState.scrollOffset,
-                      ),
-                    ),
-                  ),
-                ),
-                _showBackgroundSub(ref, videoHeight, subWidth, frameState),
-                Positioned(
-                  top: 15,
-                  right: 15,
-                  child: PlaybackPosition(
-                    position: frameState.effectiveTime,
-                    total: totalDuration,
-                  ),
-                ),
-              ],
-            ),
-          ),
+          child: scene,
         ),
       ),
     );
@@ -143,6 +157,8 @@ class ExportVideoFrame extends ConsumerWidget {
         progress: frameState.transitionProgress,
         colorProgress: frameState.colorTransitionProgress,
         nextSubtitle: nextSubtitle,
+        showPointer: showPointers,
+        pointerKey: ExportVideoFrame.mainPointerKey,
       ),
     );
   }
@@ -180,6 +196,8 @@ class ExportVideoFrame extends ConsumerWidget {
                 progress: 1.0,
                 colorProgress: 1.0,
                 timestamp: frameState.effectiveTime,
+                showPointer: showPointers,
+                pointerKey: ExportVideoFrame.backgroundPointerKey,
               ),
               FractionallySizedBox(
                 widthFactor: subtitleWidthFactor,
