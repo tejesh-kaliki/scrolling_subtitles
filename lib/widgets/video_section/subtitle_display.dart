@@ -1,29 +1,32 @@
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:provider/provider.dart';
 import 'package:scrolling_subtitles/extensions.dart';
+import 'package:scrolling_subtitles/providers/options_provider.dart';
 import 'package:scrolling_subtitles/states/colors_state.dart';
-import 'package:scrolling_subtitles/states/options_state.dart';
 import 'package:scrolling_subtitles/widgets/video_section/subtitle_painter.dart';
 import 'package:subtitle/subtitle.dart';
 
-class SubtitleDisplay extends StatelessWidget {
+class SubtitleDisplay extends ConsumerWidget {
   final Subtitle subtitle;
   final bool blur;
   final bool current;
+  final double progress;
 
   const SubtitleDisplay(
     this.subtitle, {
     super.key,
     this.blur = false,
     this.current = false,
+    this.progress = 0.0,
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     ColorsState colorsState = context.watch<ColorsState>();
-    OptionsState optionsState = context.watch<OptionsState>();
+    final options = ref.watch(optionsProvider);
     String text = subtitle.textWithoutSpeaker;
 
     List<Color> colors;
@@ -40,15 +43,18 @@ class SubtitleDisplay extends StatelessWidget {
       painter: SubtitlePainter(
         text: text,
         colors: colors,
-        options: optionsState,
+        options: options,
       ),
       child: Container(),
     );
 
     if (blur && text.isNotEmpty) {
+      double blurAmount = 0;
+      final p = Curves.easeOut.transform(progress);
+      blurAmount = (1 - p) * 5;
       child = ImageFiltered(
-        imageFilter:
-            ImageFilter.blur(sigmaX: 5, sigmaY: 5, tileMode: TileMode.clamp),
+        imageFilter: ImageFilter.blur(
+            sigmaX: blurAmount, sigmaY: blurAmount, tileMode: TileMode.clamp),
         child: child,
       );
     }

@@ -13,76 +13,105 @@ class SubtitleHighlight extends StatelessWidget {
   const SubtitleHighlight({
     super.key,
     required this.subtitle,
+    required this.progress,
+    required this.colorProgress,
+    required this.timestamp,
+    this.nextSubtitle,
     this.height = 80.0,
     this.maxHeight = double.infinity,
   });
 
   final Subtitle? subtitle;
+  final Subtitle? nextSubtitle;
+  final Duration timestamp;
+  final double progress;
+  final double colorProgress;
   final double height;
   final double maxHeight;
 
-  @override
-  Widget build(BuildContext context) {
-    double borderRadius = 20, boxHeight = min(height, maxHeight);
-    ColorsState colorsState = context.watch<ColorsState>();
-    List<String> characters = subtitle?.characters ?? [];
-    List<Color> colors = characters.map((e) => colorsState.of(e)).toList();
-    if (colors.isEmpty) colors.add(Colors.white);
+  List<Color> _colors(BuildContext context, Subtitle? s) {
+    final colorsState = context.watch<ColorsState>();
+    final chars = s?.characters ?? const <String>[];
+    final cols = chars.map((e) => colorsState.of(e)).toList();
+    if (cols.isEmpty) return [Colors.white];
+    return cols;
+  }
 
-    BoxDecoration borderDecoration;
-    LinearGradient gradient;
-    if (colors.length == 1) {
-      gradient = LinearGradient(colors: [colors.first, colors.first]);
-    } else {
-      gradient = LinearGradient(colors: colors);
-    }
-    borderDecoration = BoxDecoration(
+  BoxDecoration _decoration(List<Color> colors, double borderRadius) {
+    final gradient = colors.length == 1
+        ? LinearGradient(colors: [colors.first, colors.first])
+        : LinearGradient(colors: colors);
+
+    return BoxDecoration(
       borderRadius: BorderRadius.circular(borderRadius),
       border: GradientBoxBorder(gradient: gradient, width: 3),
       gradient: gradient.scale(0.3),
     );
+  }
+
+  Widget _box(BuildContext context, Subtitle? s, double boxHeight) {
+    final colors = _colors(context, s);
+    final borderRadius = 20.0;
+
+    return Stack(
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(borderRadius),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+            child: Container(height: boxHeight),
+          ),
+        ),
+        Container(
+          decoration: _decoration(colors, borderRadius),
+          height: boxHeight,
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final boxHeight = min(height, maxHeight);
+    final currColors = _colors(context, subtitle);
+    final nextColors = _colors(context, nextSubtitle);
+    final sameChars = nextSubtitle != null &&
+        subtitle!.characters.toSet().difference(nextSubtitle!.characters.toSet()).isEmpty &&
+        nextSubtitle!.characters.toSet().difference(subtitle!.characters.toSet()).isEmpty;
+    final p = sameChars ? 0.0 : colorProgress;
+    final pointerColors = (nextSubtitle == null || sameChars)
+        ? currColors
+        : List.generate(
+            currColors.length,
+            (i) => Color.lerp(currColors[i], nextColors[i % nextColors.length], p)!,
+          );
 
     return Row(
       children: [
-        Flexible(fit: FlexFit.tight, child: SubtitlePointer(colors: colors)),
+        Flexible(
+          fit: FlexFit.tight,
+          child: SubtitlePointer(colors: pointerColors, timestamp: timestamp),
+        ),
         Flexible(
           flex: 8,
           child: Stack(
             alignment: Alignment.centerLeft,
             children: [
-              AnimatedSwitcher(
-                duration: const Duration(milliseconds: 300),
-                transitionBuilder: (Widget child, Animation<double> animation) {
-                  return FadeTransition(
-                    opacity: animation,
-                    child: child,
-                  );
-                },
-                child: Stack(
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(borderRadius),
-                      child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                        child: Container(height: boxHeight),
-                      ),
-                    ),
-                    Container(
-                      key: ValueKey(characters.toString()),
-                      decoration: borderDecoration,
-                      height: boxHeight,
-                    ),
-                  ],
-                ),
-              ),
+              if (nextSubtitle != null && !sameChars)
+                Opacity(opacity: p, child: _box(context, nextSubtitle, boxHeight)),
+              Opacity(opacity: (nextSubtitle == null || sameChars) ? 1.0 : 1 - p, child: _box(context, subtitle, boxHeight)),
               Transform.translate(
                 offset: Offset(10, -boxHeight / 2),
-                child: CharacterName(subtitle: subtitle),
+                child: CharacterName(
+                  subtitle: subtitle,
+                  nextSubtitle: nextSubtitle,
+                  progress: colorProgress,
+                ),
               ),
             ],
           ),
         ),
-        Flexible(child: Container()),
+        const Flexible(child: SizedBox()),
       ],
     );
   }
